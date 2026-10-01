@@ -26,7 +26,11 @@ class W5500LinkMonitor : public PollingComponent {
   // and arms the poller. Called from the w5500_link_monitor.start action only
   // on WiFi-mode boots. No-op (with warning) if ethernet is already enabled —
   // belt-and-braces against the boot lambda somehow activating both.
-  void start();
+  // Stays idle when no W5500 answers, so a board without the chip never
+  // reads link state off a floating bus. With wait_for_link_cycle set, the
+  // link must be seen down before an up fires, so a cable with link but no
+  // DHCP doesn't bounce the device between interfaces.
+  void start(bool wait_for_link_cycle = false);
 
   void set_interface(spi_host_device_t interface) { this->interface_ = interface; }
   void set_clock_speed(uint32_t clock_speed) { this->clock_speed_ = clock_speed; }
@@ -43,7 +47,9 @@ class W5500LinkMonitor : public PollingComponent {
   }
 
  protected:
-  bool read_phycfgr_(uint8_t *out);
+  bool read_common_register_(uint16_t addr, uint8_t *out);
+  bool chip_present_();
+  void release_bus_();
 
   spi_host_device_t interface_{SPI2_HOST};
   uint32_t clock_speed_{20'000'000};
@@ -63,7 +69,9 @@ class W5500LinkMonitor : public PollingComponent {
 
 template<typename... Ts> class StartAction : public Action<Ts...>, public Parented<W5500LinkMonitor> {
  public:
-  void play(Ts... /*x*/) override { this->parent_->start(); }
+  TEMPLATABLE_VALUE(bool, wait_for_link_cycle)
+
+  void play(const Ts &...x) override { this->parent_->start(this->wait_for_link_cycle_.value(x...)); }
 };
 
 }  // namespace esphome::w5500_link_monitor

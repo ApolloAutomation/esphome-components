@@ -2,6 +2,7 @@
 
 #ifdef USE_ESP32
 
+#include "esphome/core/hal.h"
 #include "esphome/core/log.h"
 
 #ifdef USE_ETHERNET
@@ -15,8 +16,13 @@ namespace esphome::w5500_link_monitor {
 // of the common register block in VDM mode, every field is zero -> control byte
 // 0x00.
 static constexpr uint16_t W5500_PHYCFGR_ADDR = 0x002E;
+static constexpr uint16_t W5500_VERSIONR_ADDR = 0x0039;
+static constexpr uint8_t W5500_VERSIONR_VALUE = 0x04;
 static constexpr uint8_t W5500_CONTROL_READ_COMMON = 0x00;
 static constexpr uint8_t W5500_PHYCFGR_LNK_BIT = 0x01;
+// A floating bus reads 0x00 or 0xFF, so two consecutive matches rule out noise
+static constexpr uint8_t CHIP_PROBE_ATTEMPTS = 10;
+static constexpr uint32_t CHIP_PROBE_INTERVAL_MS = 5;
 
 static const char *const TAG = "w5500_link_monitor";
 
@@ -41,7 +47,7 @@ void W5500LinkMonitor::setup() {
   this->stop_poller();
 }
 
-void W5500LinkMonitor::start() {
+void W5500LinkMonitor::start(bool wait_for_link_cycle) {
   if (this->active_) {
     ESP_LOGW(TAG, "start() called twice; ignoring");
     return;
@@ -86,18 +92,51 @@ void W5500LinkMonitor::start() {
     return;
   }
 
+  if (!this->chip_present_()) {
+    ESP_LOGW(TAG, "No W5500 detected; link monitoring disabled");
+    this->release_bus_();
+    return;
+  }
+
   this->active_ = true;
-  this->last_link_up_ = false;
+  // Seeding "up" means the first rising edge needs a down observed first
+  this->last_link_up_ = wait_for_link_cycle;
+  if (wait_for_link_cycle) {
+    ESP_LOGI(TAG, "Waiting for the link to drop before switching to ethernet");
+  }
   this->start_poller();
 }
 
-bool W5500LinkMonitor::read_phycfgr_(uint8_t *out) {
+bool W5500LinkMonitor::chip_present_() {
+  uint8_t matches = 0;
+  for (uint8_t attempt = 0; attempt < CHIP_PROBE_ATTEMPTS; attempt++) {
+    uint8_t version;
+    if (this->read_common_register_(W5500_VERSIONR_ADDR, &version) && version == W5500_VERSIONR_VALUE) {
+      if (++matches >= 2)
+        return true;
+    } else {
+      matches = 0;
+    }
+    delay(CHIP_PROBE_INTERVAL_MS);  // NOLINT
+  }
+  return false;
+}
+
+void W5500LinkMonitor::release_bus_() {
+  if (this->spi_handle_ != nullptr) {
+    spi_bus_remove_device(this->spi_handle_);
+    this->spi_handle_ = nullptr;
+  }
+  spi_bus_free(this->interface_);
+}
+
+bool W5500LinkMonitor::read_common_register_(uint16_t addr, uint8_t *out) {
   // len <= 4 -> use the inline SPI_TRANS_USE_RXDATA buffer to avoid a
   // per-transaction DMA-capable allocation, same guard the stock W5500 driver
   // uses for small reads.
   spi_transaction_t trans = {};
   trans.flags = SPI_TRANS_USE_RXDATA;
-  trans.cmd = W5500_PHYCFGR_ADDR;
+  trans.cmd = addr;
   trans.addr = W5500_CONTROL_READ_COMMON;
   trans.length = 8;
   esp_err_t err = spi_device_polling_transmit(this->spi_handle_, &trans);
@@ -113,12 +152,18 @@ void W5500LinkMonitor::update() {
     return;
   }
   uint8_t phycfgr;
-  if (!this->read_phycfgr_(&phycfgr)) {
+  if (!this->read_common_register_(W5500_PHYCFGR_ADDR, &phycfgr)) {
     ESP_LOGW(TAG, "Failed to read PHYCFGR");
     return;
   }
   const bool link_up = (phycfgr & W5500_PHYCFGR_LNK_BIT) != 0;
   if (link_up && !this->last_link_up_) {
+    // Confirm the chip again so a glitch or a half-seated module can't trigger a reboot
+    uint8_t version;
+    if (!this->read_common_register_(W5500_VERSIONR_ADDR, &version) || version != W5500_VERSIONR_VALUE) {
+      ESP_LOGW(TAG, "Ignoring link up: W5500 not responding");
+      return;
+    }
     ESP_LOGD(TAG, "Link detected (PHYCFGR=0x%02X), firing on_link_up", phycfgr);
     // Disarm and tear down the SPI bus before invoking the callback. The
     // callback is expected to reboot, but if the user's chain defers (delay,
@@ -127,11 +172,7 @@ void W5500LinkMonitor::update() {
     // claim the host.
     this->active_ = false;
     this->stop_poller();
-    if (this->spi_handle_ != nullptr) {
-      spi_bus_remove_device(this->spi_handle_);
-      this->spi_handle_ = nullptr;
-    }
-    spi_bus_free(this->interface_);
+    this->release_bus_();
     this->link_up_callback_.call();
     return;
   }

@@ -22,6 +22,7 @@ CONF_CLOCK_SPEED = "clock_speed"
 CONF_ETHERNET_ID = "ethernet_id"
 CONF_INTERFACE = "interface"
 CONF_ON_LINK_UP = "on_link_up"
+CONF_WAIT_FOR_LINK_CYCLE = "wait_for_link_cycle"
 
 w5500_link_monitor_ns = cg.esphome_ns.namespace("w5500_link_monitor")
 W5500LinkMonitor = w5500_link_monitor_ns.class_(
@@ -78,13 +79,20 @@ FINAL_VALIDATE_SCHEMA = _final_validate
     "w5500_link_monitor.start",
     StartAction,
     automation.maybe_simple_id(
-        {cv.Required(CONF_ID): cv.use_id(W5500LinkMonitor)}
+        {
+            cv.Required(CONF_ID): cv.use_id(W5500LinkMonitor),
+            cv.Optional(CONF_WAIT_FOR_LINK_CYCLE, default=False): cv.templatable(
+                cv.boolean
+            ),
+        }
     ),
     synchronous=True,
 )
 async def w5500_link_monitor_start_to_code(config, action_id, template_arg, args):
     var = cg.new_Pvariable(action_id, template_arg)
     await cg.register_parented(var, config[CONF_ID])
+    wait = await cg.templatable(config[CONF_WAIT_FOR_LINK_CYCLE], args, bool)
+    cg.add(var.set_wait_for_link_cycle(wait))
     return var
 
 
